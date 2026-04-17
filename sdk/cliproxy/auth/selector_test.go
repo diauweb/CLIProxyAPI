@@ -790,6 +790,31 @@ func TestExtractSessionID_IdempotencyKey(t *testing.T) {
 	}
 }
 
+func TestExtractSessionID_ExplicitMetadataPriority(t *testing.T) {
+	t.Parallel()
+
+	payload := []byte(`{"conversation_id":"conv-1","previous_response_id":"resp-1"}`)
+	metadata := map[string]any{
+		cliproxyexecutor.SessionRoutingKeyMetadataKey: "header:sess-1",
+	}
+
+	got := ExtractSessionID(nil, payload, metadata)
+	if got != "header:sess-1" {
+		t.Fatalf("ExtractSessionID() = %q, want %q", got, "header:sess-1")
+	}
+}
+
+func TestExtractSessionID_PreviousResponseIDBeforeConversationID(t *testing.T) {
+	t.Parallel()
+
+	payload := []byte(`{"conversation_id":"conv-1","previous_response_id":"resp-1"}`)
+
+	got := ExtractSessionID(nil, payload, nil)
+	if got != "resp:resp-1" {
+		t.Fatalf("ExtractSessionID() = %q, want %q", got, "resp:resp-1")
+	}
+}
+
 func TestExtractSessionID_MessageHashFallback(t *testing.T) {
 	t.Parallel()
 

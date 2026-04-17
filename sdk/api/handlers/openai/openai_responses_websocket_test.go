@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,12 +25,6 @@ import (
 type websocketCaptureExecutor struct {
 	streamCalls int
 	payloads    [][]byte
-}
-
-type websocketCompactionCaptureExecutor struct {
-	mu             sync.Mutex
-	streamPayloads [][]byte
-	compactPayload []byte
 }
 
 type orderedWebsocketSelector struct {
@@ -133,52 +126,6 @@ func (e *websocketCaptureExecutor) HttpRequest(context.Context, *coreauth.Auth, 
 	return nil, errors.New("not implemented")
 }
 
-func (e *websocketCompactionCaptureExecutor) Identifier() string { return "test-provider" }
-
-func (e *websocketCompactionCaptureExecutor) Execute(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (coreexecutor.Response, error) {
-	e.mu.Lock()
-	e.compactPayload = bytes.Clone(req.Payload)
-	e.mu.Unlock()
-	if opts.Alt != "responses/compact" {
-		return coreexecutor.Response{}, fmt.Errorf("unexpected non-compact execute alt: %q", opts.Alt)
-	}
-	return coreexecutor.Response{Payload: []byte(`{"id":"cmp-1","object":"response.compaction"}`)}, nil
-}
-
-func (e *websocketCompactionCaptureExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, req coreexecutor.Request, _ coreexecutor.Options) (*coreexecutor.StreamResult, error) {
-	e.mu.Lock()
-	callIndex := len(e.streamPayloads)
-	e.streamPayloads = append(e.streamPayloads, bytes.Clone(req.Payload))
-	e.mu.Unlock()
-
-	var payload []byte
-	switch callIndex {
-	case 0:
-		payload = []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[{"type":"function_call","id":"fc-1","call_id":"call-1","name":"tool"}]}}`)
-	case 1:
-		payload = []byte(`{"type":"response.completed","response":{"id":"resp-2","output":[{"type":"message","id":"assistant-1"}]}}`)
-	default:
-		payload = []byte(`{"type":"response.completed","response":{"id":"resp-3","output":[{"type":"message","id":"assistant-2"}]}}`)
-	}
-
-	chunks := make(chan coreexecutor.StreamChunk, 1)
-	chunks <- coreexecutor.StreamChunk{Payload: payload}
-	close(chunks)
-	return &coreexecutor.StreamResult{Chunks: chunks}, nil
-}
-
-func (e *websocketCompactionCaptureExecutor) Refresh(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
-	return auth, nil
-}
-
-func (e *websocketCompactionCaptureExecutor) CountTokens(context.Context, *coreauth.Auth, coreexecutor.Request, coreexecutor.Options) (coreexecutor.Response, error) {
-	return coreexecutor.Response{}, errors.New("not implemented")
-}
-
-func (e *websocketCompactionCaptureExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
-	return nil, errors.New("not implemented")
-}
-
 func TestNormalizeResponsesWebsocketRequestCreate(t *testing.T) {
 	raw := []byte(`{"type":"response.create","model":"test-model","stream":false,"input":[{"type":"message","id":"msg-1"}]}`)
 
@@ -200,15 +147,11 @@ func TestNormalizeResponsesWebsocketRequestCreate(t *testing.T) {
 	}
 }
 
-func TestNormalizeResponsesWebsocketRequestCreateWithHistory(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"message","id":"msg-1"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"function_call","id":"fc-1","call_id":"call-1"},
-		{"type":"message","id":"assistant-1"}
-	]`)
+func TestNormalizeResponsesWebsocketRequestCreateWithHistoryPreservesExplicitInput(t *testing.T) {
+	lastRequest := []byte(`{"model":"test-model","stream":true,"instructions":"be helpful","input":[{"type":"message","id":"msg-1"}]}`)
 	raw := []byte(`{"type":"response.create","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1"}]}`)
 
-	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
+	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, nil)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -218,31 +161,23 @@ func TestNormalizeResponsesWebsocketRequestCreateWithHistory(t *testing.T) {
 	if gjson.GetBytes(normalized, "model").String() != "test-model" {
 		t.Fatalf("unexpected model: %s", gjson.GetBytes(normalized, "model").String())
 	}
-
-	input := gjson.GetBytes(normalized, "input").Array()
-	if len(input) != 4 {
-		t.Fatalf("merged input len = %d, want 4", len(input))
+	if gjson.GetBytes(normalized, "instructions").String() != "be helpful" {
+		t.Fatalf("unexpected instructions: %s", gjson.GetBytes(normalized, "instructions").String())
 	}
-	if input[0].Get("id").String() != "msg-1" ||
-		input[1].Get("id").String() != "fc-1" ||
-		input[2].Get("id").String() != "assistant-1" ||
-		input[3].Get("id").String() != "tool-out-1" {
-		t.Fatalf("unexpected merged input order")
+	input := gjson.GetBytes(normalized, "input").Array()
+	if len(input) != 1 || input[0].Get("id").String() != "tool-out-1" {
+		t.Fatalf("explicit websocket input must be forwarded as-is: %s", normalized)
 	}
 	if !bytes.Equal(next, normalized) {
 		t.Fatalf("next request snapshot should match normalized request")
 	}
 }
 
-func TestNormalizeResponsesWebsocketRequestWithPreviousResponseIDIncremental(t *testing.T) {
+func TestNormalizeResponsesWebsocketRequestWithPreviousResponseIDPreservesContinuation(t *testing.T) {
 	lastRequest := []byte(`{"model":"test-model","stream":true,"instructions":"be helpful","input":[{"type":"message","id":"msg-1"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"function_call","id":"fc-1","call_id":"call-1"},
-		{"type":"message","id":"assistant-1"}
-	]`)
 	raw := []byte(`{"type":"response.create","previous_response_id":"resp-1","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1"}]}`)
 
-	normalized, next, errMsg := normalizeResponsesWebsocketRequestWithMode(raw, lastRequest, lastResponseOutput, true, false)
+	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, nil)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
@@ -270,73 +205,18 @@ func TestNormalizeResponsesWebsocketRequestWithPreviousResponseIDIncremental(t *
 	}
 }
 
-func TestNormalizeResponsesWebsocketRequestWithPreviousResponseIDMergedWhenIncrementalDisabled(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"message","id":"msg-1"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"function_call","id":"fc-1","call_id":"call-1"},
-		{"type":"message","id":"assistant-1"}
-	]`)
-	raw := []byte(`{"type":"response.create","previous_response_id":"resp-1","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1"}]}`)
-
-	normalized, next, errMsg := normalizeResponsesWebsocketRequestWithMode(raw, lastRequest, lastResponseOutput, false, false)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-	if gjson.GetBytes(normalized, "previous_response_id").Exists() {
-		t.Fatalf("previous_response_id must be removed when incremental mode is disabled")
-	}
-	input := gjson.GetBytes(normalized, "input").Array()
-	if len(input) != 4 {
-		t.Fatalf("merged input len = %d, want 4", len(input))
-	}
-	if input[0].Get("id").String() != "msg-1" ||
-		input[1].Get("id").String() != "fc-1" ||
-		input[2].Get("id").String() != "assistant-1" ||
-		input[3].Get("id").String() != "tool-out-1" {
-		t.Fatalf("unexpected merged input order")
-	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match normalized request")
-	}
-}
-
-func TestNormalizeResponsesWebsocketRequestAppend(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"message","id":"msg-1"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"message","id":"assistant-1"},
-		{"type":"function_call_output","id":"tool-out-1"}
-	]`)
-	raw := []byte(`{"type":"response.append","input":[{"type":"message","id":"msg-2"},{"type":"message","id":"msg-3"}]}`)
-
-	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-	input := gjson.GetBytes(normalized, "input").Array()
-	if len(input) != 5 {
-		t.Fatalf("merged input len = %d, want 5", len(input))
-	}
-	if input[0].Get("id").String() != "msg-1" ||
-		input[1].Get("id").String() != "assistant-1" ||
-		input[2].Get("id").String() != "tool-out-1" ||
-		input[3].Get("id").String() != "msg-2" ||
-		input[4].Get("id").String() != "msg-3" {
-		t.Fatalf("unexpected merged input order")
-	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match normalized append request")
-	}
-}
-
-func TestNormalizeResponsesWebsocketRequestAppendWithoutCreate(t *testing.T) {
+func TestNormalizeResponsesWebsocketRequestAppendRejected(t *testing.T) {
 	raw := []byte(`{"type":"response.append","input":[]}`)
 
 	_, _, errMsg := normalizeResponsesWebsocketRequest(raw, nil, nil)
 	if errMsg == nil {
-		t.Fatalf("expected error for append without previous request")
+		t.Fatalf("expected error for response.append")
 	}
 	if errMsg.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", errMsg.StatusCode, http.StatusBadRequest)
+	}
+	if !strings.Contains(errMsg.Error.Error(), "unsupported websocket request type") {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
 }
 
@@ -681,7 +561,7 @@ func TestForwardResponsesWebsocketPreservesCompletedEvent(t *testing.T) {
 		close(errCh)
 
 		var timelineLog strings.Builder
-		completedOutput, err := (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+		err = (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
 			ctx,
 			conn,
 			func(...interface{}) {},
@@ -692,10 +572,6 @@ func TestForwardResponsesWebsocketPreservesCompletedEvent(t *testing.T) {
 		)
 		if err != nil {
 			serverErrCh <- err
-			return
-		}
-		if gjson.GetBytes(completedOutput, "0.id").String() != "out-1" {
-			serverErrCh <- errors.New("completed output not captured")
 			return
 		}
 		if !strings.Contains(timelineLog.String(), "Event: websocket.response") {
@@ -760,7 +636,7 @@ func TestForwardResponsesWebsocketLogsAttemptedResponseOnWriteFailure(t *testing
 			return
 		}
 
-		_, err = (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
+		err = (*OpenAIResponsesAPIHandler)(nil).forwardResponsesWebsocket(
 			ctx,
 			conn,
 			func(...interface{}) {},
@@ -844,83 +720,18 @@ func TestResponsesWebsocketTimelineRecordsDisconnectEvent(t *testing.T) {
 	}
 }
 
-func TestWebsocketUpstreamSupportsIncrementalInputForModel(t *testing.T) {
-	manager := coreauth.NewManager(nil, nil, nil)
-	auth := &coreauth.Auth{
-		ID:         "auth-ws",
-		Provider:   "test-provider",
-		Status:     coreauth.StatusActive,
-		Attributes: map[string]string{"websockets": "true"},
-	}
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("Register auth: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
-	t.Cleanup(func() {
-		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-	})
-
-	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	h := NewOpenAIResponsesAPIHandler(base)
-	if !h.websocketUpstreamSupportsIncrementalInputForModel("test-model") {
-		t.Fatalf("expected websocket-capable upstream for test-model")
-	}
-}
-
-func TestWebsocketUpstreamSupportsCompactionReplayForModel(t *testing.T) {
-	manager := coreauth.NewManager(nil, nil, nil)
-	auth := &coreauth.Auth{
-		ID:       "auth-codex",
-		Provider: "codex",
-		Status:   coreauth.StatusActive,
-	}
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("Register auth: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
-	t.Cleanup(func() {
-		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-	})
-
-	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	h := NewOpenAIResponsesAPIHandler(base)
-	if !h.websocketUpstreamSupportsCompactionReplayForModel("test-model") {
-		t.Fatalf("expected codex upstream to support compaction replay")
-	}
-}
-
-func TestWebsocketUpstreamSupportsCompactionReplayForModelFalseWhenMixedBackends(t *testing.T) {
-	manager := coreauth.NewManager(nil, nil, nil)
-	auths := []*coreauth.Auth{
-		{ID: "auth-codex", Provider: "codex", Status: coreauth.StatusActive},
-		{ID: "auth-claude", Provider: "claude", Status: coreauth.StatusActive},
-	}
-	for _, auth := range auths {
-		if _, err := manager.Register(context.Background(), auth); err != nil {
-			t.Fatalf("Register auth %s: %v", auth.ID, err)
-		}
-		registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
-	}
-	t.Cleanup(func() {
-		for _, auth := range auths {
-			registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-		}
-	})
-
-	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	h := NewOpenAIResponsesAPIHandler(base)
-	if h.websocketUpstreamSupportsCompactionReplayForModel("test-model") {
-		t.Fatalf("expected mixed backend model to disable compaction replay bypass")
-	}
-}
-
-func TestResponsesWebsocketPrewarmHandledLocallyForSSEUpstream(t *testing.T) {
+func TestResponsesWebsocketForwardsWarmupAndContinuationUpstream(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	executor := &websocketCaptureExecutor{}
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{ID: "auth-sse", Provider: executor.Identifier(), Status: coreauth.StatusActive}
+	auth := &coreauth.Auth{
+		ID:         "auth-ws",
+		Provider:   executor.Identifier(),
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"websockets": "true"},
+	}
 	if _, err := manager.Register(context.Background(), auth); err != nil {
 		t.Fatalf("Register auth: %v", err)
 	}
@@ -943,78 +754,53 @@ func TestResponsesWebsocketPrewarmHandledLocallyForSSEUpstream(t *testing.T) {
 		t.Fatalf("dial websocket: %v", err)
 	}
 	defer func() {
-		errClose := conn.Close()
-		if errClose != nil {
+		if errClose := conn.Close(); errClose != nil {
 			t.Fatalf("close websocket: %v", errClose)
 		}
 	}()
 
-	errWrite := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"test-model","generate":false}`))
-	if errWrite != nil {
-		t.Fatalf("write prewarm websocket message: %v", errWrite)
+	requests := []string{
+		`{"type":"response.create","model":"test-model","generate":false,"input":[]}`,
+		`{"type":"response.create","previous_response_id":"resp-1","input":[{"type":"message","id":"msg-1"}]}`,
+	}
+	for i := range requests {
+		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(requests[i])); errWrite != nil {
+			t.Fatalf("write websocket message %d: %v", i+1, errWrite)
+		}
+		_, payload, errReadMessage := conn.ReadMessage()
+		if errReadMessage != nil {
+			t.Fatalf("read websocket message %d: %v", i+1, errReadMessage)
+		}
+		if got := gjson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
+			t.Fatalf("message %d payload type = %s, want %s", i+1, got, wsEventTypeCompleted)
+		}
 	}
 
-	_, createdPayload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read prewarm created message: %v", errReadMessage)
+	if executor.streamCalls != 2 {
+		t.Fatalf("stream calls = %d, want 2", executor.streamCalls)
 	}
-	if gjson.GetBytes(createdPayload, "type").String() != "response.created" {
-		t.Fatalf("created payload type = %s, want response.created", gjson.GetBytes(createdPayload, "type").String())
-	}
-	prewarmResponseID := gjson.GetBytes(createdPayload, "response.id").String()
-	if prewarmResponseID == "" {
-		t.Fatalf("prewarm response id is empty")
-	}
-	if executor.streamCalls != 0 {
-		t.Fatalf("stream calls after prewarm = %d, want 0", executor.streamCalls)
+	if len(executor.payloads) != 2 {
+		t.Fatalf("captured upstream payloads = %d, want 2", len(executor.payloads))
 	}
 
-	_, completedPayload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read prewarm completed message: %v", errReadMessage)
+	warmup := executor.payloads[0]
+	if !gjson.GetBytes(warmup, "generate").Exists() || gjson.GetBytes(warmup, "generate").Bool() {
+		t.Fatalf("warmup generate flag must be forwarded unchanged: %s", warmup)
 	}
-	if gjson.GetBytes(completedPayload, "type").String() != wsEventTypeCompleted {
-		t.Fatalf("completed payload type = %s, want %s", gjson.GetBytes(completedPayload, "type").String(), wsEventTypeCompleted)
-	}
-	if gjson.GetBytes(completedPayload, "response.id").String() != prewarmResponseID {
-		t.Fatalf("completed response id = %s, want %s", gjson.GetBytes(completedPayload, "response.id").String(), prewarmResponseID)
-	}
-	if gjson.GetBytes(completedPayload, "response.usage.total_tokens").Int() != 0 {
-		t.Fatalf("prewarm total tokens = %d, want 0", gjson.GetBytes(completedPayload, "response.usage.total_tokens").Int())
+	if gjson.GetBytes(warmup, "model").String() != "test-model" {
+		t.Fatalf("warmup model = %s, want test-model", gjson.GetBytes(warmup, "model").String())
 	}
 
-	secondRequest := fmt.Sprintf(`{"type":"response.create","previous_response_id":%q,"input":[{"type":"message","id":"msg-1"}]}`, prewarmResponseID)
-	errWrite = conn.WriteMessage(websocket.TextMessage, []byte(secondRequest))
-	if errWrite != nil {
-		t.Fatalf("write follow-up websocket message: %v", errWrite)
+	continuation := executor.payloads[1]
+	if gjson.GetBytes(continuation, "previous_response_id").String() != "resp-1" {
+		t.Fatalf("previous_response_id must be forwarded unchanged: %s", continuation)
 	}
-
-	_, upstreamPayload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read upstream completed message: %v", errReadMessage)
+	if gjson.GetBytes(continuation, "model").String() != "test-model" {
+		t.Fatalf("continuation model = %s, want test-model", gjson.GetBytes(continuation, "model").String())
 	}
-	if gjson.GetBytes(upstreamPayload, "type").String() != wsEventTypeCompleted {
-		t.Fatalf("upstream payload type = %s, want %s", gjson.GetBytes(upstreamPayload, "type").String(), wsEventTypeCompleted)
-	}
-	if executor.streamCalls != 1 {
-		t.Fatalf("stream calls after follow-up = %d, want 1", executor.streamCalls)
-	}
-	if len(executor.payloads) != 1 {
-		t.Fatalf("captured upstream payloads = %d, want 1", len(executor.payloads))
-	}
-	forwarded := executor.payloads[0]
-	if gjson.GetBytes(forwarded, "previous_response_id").Exists() {
-		t.Fatalf("previous_response_id leaked upstream: %s", forwarded)
-	}
-	if gjson.GetBytes(forwarded, "generate").Exists() {
-		t.Fatalf("generate leaked upstream: %s", forwarded)
-	}
-	if gjson.GetBytes(forwarded, "model").String() != "test-model" {
-		t.Fatalf("forwarded model = %s, want test-model", gjson.GetBytes(forwarded, "model").String())
-	}
-	input := gjson.GetBytes(forwarded, "input").Array()
+	input := gjson.GetBytes(continuation, "input").Array()
 	if len(input) != 1 || input[0].Get("id").String() != "msg-1" {
-		t.Fatalf("unexpected forwarded input: %s", forwarded)
+		t.Fatalf("unexpected continuation input: %s", continuation)
 	}
 }
 
@@ -1108,510 +894,32 @@ func TestResponsesWebsocketPinsOnlyWebsocketCapableAuth(t *testing.T) {
 		}
 	}
 
-	if got := executor.AuthIDs(); len(got) != 2 || got[0] != "auth-sse" || got[1] != "auth-ws" {
-		t.Fatalf("selected auth IDs = %v, want [auth-sse auth-ws]", got)
+	if got := executor.AuthIDs(); len(got) != 2 || got[0] != "auth-sse" || got[1] != "auth-sse" {
+		t.Fatalf("selected auth IDs = %v, want [auth-sse auth-sse]", got)
 	}
 }
 
-func TestNormalizeResponsesWebsocketRequestTreatsTranscriptReplacementAsReset(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"message","id":"msg-1"},{"type":"function_call","id":"fc-1","call_id":"call-1"},{"type":"function_call_output","id":"tool-out-1","call_id":"call-1"},{"type":"message","id":"assistant-1","role":"assistant"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"message","id":"assistant-1","role":"assistant"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[{"type":"function_call","id":"fc-compact","call_id":"call-1","name":"tool"},{"type":"message","id":"msg-2"}]}`)
+func TestNormalizeResponsesWebsocketRequestWithoutPreviousResponseIDStartsNewChain(t *testing.T) {
+	lastRequest := []byte(`{"model":"test-model","stream":true,"instructions":"be helpful","input":[{"type":"message","id":"msg-1"}]}`)
+	raw := []byte(`{"type":"response.create","input":[{"type":"message","id":"msg-2"}],"previous_response_id":null}`)
 
-	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
+	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, nil)
 	if errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
 	if gjson.GetBytes(normalized, "previous_response_id").Exists() {
-		t.Fatalf("previous_response_id must not exist in transcript replacement mode")
+		t.Fatalf("previous_response_id must not exist for a new chain: %s", normalized)
 	}
-	items := gjson.GetBytes(normalized, "input").Array()
-	if len(items) != 2 {
-		t.Fatalf("replacement input len = %d, want 2: %s", len(items), normalized)
+	if gjson.GetBytes(normalized, "model").String() != "test-model" {
+		t.Fatalf("model = %s, want test-model", gjson.GetBytes(normalized, "model").String())
 	}
-	if items[0].Get("id").String() != "fc-compact" || items[1].Get("id").String() != "msg-2" {
-		t.Fatalf("replacement transcript was not preserved as-is: %s", normalized)
+	if gjson.GetBytes(normalized, "instructions").String() != "be helpful" {
+		t.Fatalf("instructions = %s, want be helpful", gjson.GetBytes(normalized, "instructions").String())
 	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match replacement request")
-	}
-}
-
-func TestNormalizeResponsesWebsocketRequestDoesNotTreatDeveloperMessageAsReplacement(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"message","id":"msg-1"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"message","id":"assistant-1","role":"assistant"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[{"type":"message","id":"dev-1","role":"developer"},{"type":"message","id":"msg-2"}]}`)
-
-	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-	items := gjson.GetBytes(normalized, "input").Array()
-	if len(items) != 4 {
-		t.Fatalf("merged input len = %d, want 4: %s", len(items), normalized)
-	}
-	if items[0].Get("id").String() != "msg-1" ||
-		items[1].Get("id").String() != "assistant-1" ||
-		items[2].Get("id").String() != "dev-1" ||
-		items[3].Get("id").String() != "msg-2" {
-		t.Fatalf("developer follow-up should preserve merge behavior: %s", normalized)
+	if inputLen := len(gjson.GetBytes(normalized, "input").Array()); inputLen != 1 {
+		t.Fatalf("input len = %d, want 1", inputLen)
 	}
 	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match merged request")
-	}
-}
-
-func TestNormalizeResponsesWebsocketRequestDropsDuplicateFunctionCallsByCallID(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"function_call","id":"fc-1","call_id":"call-1"},{"type":"function_call_output","id":"tool-out-1","call_id":"call-1"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"function_call","id":"fc-1","call_id":"call-1","name":"tool"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[{"type":"message","id":"msg-2"}]}`)
-
-	normalized, _, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-
-	items := gjson.GetBytes(normalized, "input").Array()
-	if len(items) != 3 {
-		t.Fatalf("merged input len = %d, want 3: %s", len(items), normalized)
-	}
-	if items[0].Get("id").String() != "fc-1" ||
-		items[1].Get("id").String() != "tool-out-1" ||
-		items[2].Get("id").String() != "msg-2" {
-		t.Fatalf("unexpected merged input order: %s", normalized)
-	}
-}
-
-func TestNormalizeResponsesWebsocketRequestTreatsCustomToolTranscriptReplacementAsReset(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"message","id":"msg-1"},{"type":"custom_tool_call","id":"ctc-1","call_id":"call-1","name":"apply_patch"},{"type":"custom_tool_call_output","id":"tool-out-1","call_id":"call-1"},{"type":"message","id":"assistant-1","role":"assistant"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"message","id":"assistant-1","role":"assistant"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[{"type":"custom_tool_call","id":"ctc-compact","call_id":"call-1","name":"apply_patch"},{"type":"custom_tool_call_output","id":"tool-out-compact","call_id":"call-1"},{"type":"message","id":"msg-2"}]}`)
-
-	normalized, next, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-	if gjson.GetBytes(normalized, "previous_response_id").Exists() {
-		t.Fatalf("previous_response_id must not exist in transcript replacement mode")
-	}
-	items := gjson.GetBytes(normalized, "input").Array()
-	if len(items) != 3 {
-		t.Fatalf("replacement input len = %d, want 3: %s", len(items), normalized)
-	}
-	if items[0].Get("id").String() != "ctc-compact" ||
-		items[1].Get("id").String() != "tool-out-compact" ||
-		items[2].Get("id").String() != "msg-2" {
-		t.Fatalf("replacement transcript was not preserved as-is: %s", normalized)
-	}
-	if !bytes.Equal(next, normalized) {
-		t.Fatalf("next request snapshot should match replacement request")
-	}
-}
-
-func TestNormalizeResponsesWebsocketRequestDropsDuplicateCustomToolCallsByCallID(t *testing.T) {
-	lastRequest := []byte(`{"model":"test-model","stream":true,"input":[{"type":"custom_tool_call","id":"ctc-1","call_id":"call-1","name":"apply_patch"},{"type":"custom_tool_call_output","id":"tool-out-1","call_id":"call-1"}]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"custom_tool_call","id":"ctc-1","call_id":"call-1","name":"apply_patch"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[{"type":"message","id":"msg-2"}]}`)
-
-	normalized, _, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-
-	items := gjson.GetBytes(normalized, "input").Array()
-	if len(items) != 3 {
-		t.Fatalf("merged input len = %d, want 3: %s", len(items), normalized)
-	}
-	if items[0].Get("id").String() != "ctc-1" ||
-		items[1].Get("id").String() != "tool-out-1" ||
-		items[2].Get("id").String() != "msg-2" {
-		t.Fatalf("unexpected merged input order: %s", normalized)
-	}
-}
-
-func TestResponsesWebsocketCompactionResetsTurnStateOnCustomToolTranscriptReplacement(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	executor := &websocketCompactionCaptureExecutor{}
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{ID: "auth-sse", Provider: executor.Identifier(), Status: coreauth.StatusActive}
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("Register auth: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
-	t.Cleanup(func() {
-		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-	})
-
-	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	h := NewOpenAIResponsesAPIHandler(base)
-	router := gin.New()
-	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
-	router.POST("/v1/responses/compact", h.Compact)
-
-	server := httptest.NewServer(router)
-	defer server.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial websocket: %v", err)
-	}
-	defer func() {
-		if errClose := conn.Close(); errClose != nil {
-			t.Fatalf("close websocket: %v", errClose)
-		}
-	}()
-
-	requests := []string{
-		`{"type":"response.create","model":"test-model","input":[{"type":"message","id":"msg-1"}]}`,
-		`{"type":"response.create","input":[{"type":"custom_tool_call_output","call_id":"call-1","id":"tool-out-1"}]}`,
-	}
-	for i := range requests {
-		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(requests[i])); errWrite != nil {
-			t.Fatalf("write websocket message %d: %v", i+1, errWrite)
-		}
-		_, payload, errReadMessage := conn.ReadMessage()
-		if errReadMessage != nil {
-			t.Fatalf("read websocket message %d: %v", i+1, errReadMessage)
-		}
-		if got := gjson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
-			t.Fatalf("message %d payload type = %s, want %s", i+1, got, wsEventTypeCompleted)
-		}
-	}
-
-	compactResp, errPost := server.Client().Post(
-		server.URL+"/v1/responses/compact",
-		"application/json",
-		strings.NewReader(`{"model":"test-model","input":[{"type":"message","id":"summary-1"}]}`),
-	)
-	if errPost != nil {
-		t.Fatalf("compact request failed: %v", errPost)
-	}
-	if errClose := compactResp.Body.Close(); errClose != nil {
-		t.Fatalf("close compact response body: %v", errClose)
-	}
-	if compactResp.StatusCode != http.StatusOK {
-		t.Fatalf("compact status = %d, want %d", compactResp.StatusCode, http.StatusOK)
-	}
-
-	postCompact := `{"type":"response.create","input":[{"type":"custom_tool_call","id":"ctc-compact","call_id":"call-1","name":"apply_patch"},{"type":"custom_tool_call_output","id":"tool-out-compact","call_id":"call-1"},{"type":"message","id":"msg-2"}]}`
-	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(postCompact)); errWrite != nil {
-		t.Fatalf("write post-compact websocket message: %v", errWrite)
-	}
-	_, payload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read post-compact websocket message: %v", errReadMessage)
-	}
-	if got := gjson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
-		t.Fatalf("post-compact payload type = %s, want %s", got, wsEventTypeCompleted)
-	}
-
-	executor.mu.Lock()
-	defer executor.mu.Unlock()
-
-	if executor.compactPayload == nil {
-		t.Fatalf("compact payload was not captured")
-	}
-	if len(executor.streamPayloads) != 3 {
-		t.Fatalf("stream payload count = %d, want 3", len(executor.streamPayloads))
-	}
-
-	merged := executor.streamPayloads[2]
-	items := gjson.GetBytes(merged, "input").Array()
-	if len(items) != 3 {
-		t.Fatalf("merged input len = %d, want 3: %s", len(items), merged)
-	}
-	if items[0].Get("id").String() != "ctc-compact" ||
-		items[1].Get("id").String() != "tool-out-compact" ||
-		items[2].Get("id").String() != "msg-2" {
-		t.Fatalf("unexpected post-compact input order: %s", merged)
-	}
-	if items[0].Get("call_id").String() != "call-1" {
-		t.Fatalf("post-compact custom tool call id = %s, want call-1", items[0].Get("call_id").String())
-	}
-}
-
-func TestResponsesWebsocketCompactionResetsTurnStateOnTranscriptReplacement(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	executor := &websocketCompactionCaptureExecutor{}
-	manager := coreauth.NewManager(nil, nil, nil)
-	manager.RegisterExecutor(executor)
-	auth := &coreauth.Auth{ID: "auth-sse", Provider: executor.Identifier(), Status: coreauth.StatusActive}
-	if _, err := manager.Register(context.Background(), auth); err != nil {
-		t.Fatalf("Register auth: %v", err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: "test-model"}})
-	t.Cleanup(func() {
-		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
-	})
-
-	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
-	h := NewOpenAIResponsesAPIHandler(base)
-	router := gin.New()
-	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
-	router.POST("/v1/responses/compact", h.Compact)
-
-	server := httptest.NewServer(router)
-	defer server.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial websocket: %v", err)
-	}
-	defer func() {
-		if errClose := conn.Close(); errClose != nil {
-			t.Fatalf("close websocket: %v", errClose)
-		}
-	}()
-
-	requests := []string{
-		`{"type":"response.create","model":"test-model","input":[{"type":"message","id":"msg-1"}]}`,
-		`{"type":"response.create","input":[{"type":"function_call_output","call_id":"call-1","id":"tool-out-1"}]}`,
-	}
-	for i := range requests {
-		if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(requests[i])); errWrite != nil {
-			t.Fatalf("write websocket message %d: %v", i+1, errWrite)
-		}
-		_, payload, errReadMessage := conn.ReadMessage()
-		if errReadMessage != nil {
-			t.Fatalf("read websocket message %d: %v", i+1, errReadMessage)
-		}
-		if got := gjson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
-			t.Fatalf("message %d payload type = %s, want %s", i+1, got, wsEventTypeCompleted)
-		}
-	}
-
-	compactResp, errPost := server.Client().Post(
-		server.URL+"/v1/responses/compact",
-		"application/json",
-		strings.NewReader(`{"model":"test-model","input":[{"type":"message","id":"summary-1"}]}`),
-	)
-	if errPost != nil {
-		t.Fatalf("compact request failed: %v", errPost)
-	}
-	if errClose := compactResp.Body.Close(); errClose != nil {
-		t.Fatalf("close compact response body: %v", errClose)
-	}
-	if compactResp.StatusCode != http.StatusOK {
-		t.Fatalf("compact status = %d, want %d", compactResp.StatusCode, http.StatusOK)
-	}
-
-	// Simulate a post-compaction client turn that replaces local history with a compacted transcript.
-	// The websocket handler must treat this as a state reset, not append it to stale pre-compaction state.
-	postCompact := `{"type":"response.create","input":[{"type":"function_call","id":"fc-compact","call_id":"call-1","name":"tool"},{"type":"message","id":"msg-2"}]}`
-	if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(postCompact)); errWrite != nil {
-		t.Fatalf("write post-compact websocket message: %v", errWrite)
-	}
-	_, payload, errReadMessage := conn.ReadMessage()
-	if errReadMessage != nil {
-		t.Fatalf("read post-compact websocket message: %v", errReadMessage)
-	}
-	if got := gjson.GetBytes(payload, "type").String(); got != wsEventTypeCompleted {
-		t.Fatalf("post-compact payload type = %s, want %s", got, wsEventTypeCompleted)
-	}
-
-	executor.mu.Lock()
-	defer executor.mu.Unlock()
-
-	if executor.compactPayload == nil {
-		t.Fatalf("compact payload was not captured")
-	}
-	if len(executor.streamPayloads) != 3 {
-		t.Fatalf("stream payload count = %d, want 3", len(executor.streamPayloads))
-	}
-
-	merged := executor.streamPayloads[2]
-	items := gjson.GetBytes(merged, "input").Array()
-	if len(items) != 2 {
-		t.Fatalf("merged input len = %d, want 2: %s", len(items), merged)
-	}
-	if items[0].Get("id").String() != "fc-compact" ||
-		items[1].Get("id").String() != "msg-2" {
-		t.Fatalf("unexpected post-compact input order: %s", merged)
-	}
-	if items[0].Get("call_id").String() != "call-1" {
-		t.Fatalf("post-compact function call id = %s, want call-1", items[0].Get("call_id").String())
-	}
-}
-
-func TestInputContainsFullTranscriptFalseForAssistantMessageOnly(t *testing.T) {
-	input := gjson.Parse(`[
-		{"type":"message","role":"user","content":"hello"},
-		{"type":"message","role":"assistant","content":"hi there"}
-	]`)
-	if inputContainsFullTranscript(input) {
-		t.Fatal("assistant message alone must not be treated as full transcript")
-	}
-}
-
-func TestInputContainsFullTranscriptDetectsCompactionItem(t *testing.T) {
-	for _, typ := range []string{"compaction", "compaction_summary"} {
-		input := gjson.Parse(`[{"type":"message","role":"user","content":"hello"},{"type":"` + typ + `","encrypted_content":"summary"}]`)
-		if !inputContainsFullTranscript(input) {
-			t.Fatalf("expected full transcript for type=%s", typ)
-		}
-	}
-}
-
-func TestInputContainsFullTranscriptFalseForIncremental(t *testing.T) {
-	// Normal incremental turns: user messages or function_call_output only.
-	for _, raw := range []string{
-		`[{"type":"function_call_output","call_id":"call-1","output":"result"}]`,
-		`[{"type":"message","role":"user","content":"next question"}]`,
-		`[]`,
-	} {
-		if inputContainsFullTranscript(gjson.Parse(raw)) {
-			t.Fatalf("incremental input must not be detected as full transcript: %s", raw)
-		}
-	}
-}
-
-func TestNormalizeSubsequentRequestCompactSkipsMerge(t *testing.T) {
-	lastRequest := []byte(`{"model":"gpt-5.4","stream":true,"input":[
-		{"type":"message","role":"user","id":"msg-1","content":"original long prompt"},
-		{"type":"message","role":"assistant","id":"msg-2","content":"original long response"},
-		{"type":"function_call","id":"fc-1","call_id":"call-old","name":"bash","arguments":"{}"},
-		{"type":"function_call_output","id":"fco-1","call_id":"call-old","output":"old result"}
-	]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"message","role":"assistant","id":"msg-3","content":"another assistant reply"},
-		{"type":"function_call","id":"fc-2","call_id":"call-stale","name":"read","arguments":"{}"}
-	]`)
-
-	// Remote compact response: user messages + compaction item, NO assistant message.
-	// This is the primary compact scenario from Codex CLI.
-	raw := []byte(`{"type":"response.create","input":[
-		{"type":"message","role":"user","id":"msg-1c","content":"compacted user msg"},
-		{"type":"compaction","encrypted_content":"conversation summary"}
-	]}`)
-
-	normalized, _, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-
-	input := gjson.GetBytes(normalized, "input").Array()
-	if len(input) != 2 {
-		t.Fatalf("input len = %d, want 2 (compacted only); stale state was not skipped", len(input))
-	}
-	if input[0].Get("id").String() != "msg-1c" {
-		t.Fatalf("input[0].id = %q, want %q", input[0].Get("id").String(), "msg-1c")
-	}
-	if input[1].Get("type").String() != "compaction" {
-		t.Fatalf("input[1].type = %q, want %q", input[1].Get("type").String(), "compaction")
-	}
-}
-
-func TestNormalizeSubsequentRequestCompactMergesWhenCompactionReplayUnsupported(t *testing.T) {
-	lastRequest := []byte(`{"model":"gpt-5.4","stream":true,"input":[
-		{"type":"message","role":"user","id":"msg-1","content":"original long prompt"},
-		{"type":"message","role":"assistant","id":"msg-2","content":"original long response"},
-		{"type":"function_call","id":"fc-1","call_id":"call-old","name":"bash","arguments":"{}"},
-		{"type":"function_call_output","id":"fco-1","call_id":"call-old","output":"old result"}
-	]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"message","role":"assistant","id":"msg-3","content":"another assistant reply"},
-		{"type":"function_call","id":"fc-2","call_id":"call-stale","name":"read","arguments":"{}"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[
-		{"type":"message","role":"user","id":"msg-1c","content":"compacted user msg"},
-		{"type":"compaction","encrypted_content":"conversation summary"}
-	]}`)
-
-	normalized, _, errMsg := normalizeResponsesWebsocketRequestWithMode(raw, lastRequest, lastResponseOutput, false, false)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-
-	input := gjson.GetBytes(normalized, "input").Array()
-	if len(input) != 7 {
-		t.Fatalf("input len = %d, want 7 (merged fallback without compaction items)", len(input))
-	}
-	wantIDs := []string{"msg-1", "msg-2", "fc-1", "fco-1", "msg-3", "fc-2", "msg-1c"}
-	for i, want := range wantIDs {
-		got := input[i].Get("id").String()
-		if got != want {
-			t.Fatalf("input[%d].id = %q, want %q", i, got, want)
-		}
-	}
-	for _, item := range input {
-		if item.Get("type").String() == "compaction" || item.Get("type").String() == "compaction_summary" {
-			t.Fatalf("compaction items must be stripped for unsupported downstream fallback: %s", item.Raw)
-		}
-	}
-}
-
-func TestNormalizeSubsequentRequestIncrementalInputStillMerges(t *testing.T) {
-	// Normal incremental flow: user sends function_call_output (no assistant message).
-	lastRequest := []byte(`{"model":"gpt-5.4","stream":true,"input":[
-		{"type":"message","role":"user","id":"msg-1","content":"hello"}
-	]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"message","role":"assistant","id":"msg-2","content":"let me check"},
-		{"type":"function_call","id":"fc-1","call_id":"call-1","name":"bash","arguments":"{}"}
-	]`)
-	raw := []byte(`{"type":"response.create","input":[
-		{"type":"function_call_output","call_id":"call-1","id":"fco-1","output":"done"}
-	]}`)
-
-	normalized, _, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-
-	input := gjson.GetBytes(normalized, "input").Array()
-
-	// Should be merged: msg-1 + msg-2 + fc-1 + fco-1 = 4 items
-	if len(input) != 4 {
-		t.Fatalf("input len = %d, want 4 (merged)", len(input))
-	}
-	wantIDs := []string{"msg-1", "msg-2", "fc-1", "fco-1"}
-	for i, want := range wantIDs {
-		got := input[i].Get("id").String()
-		if got != want {
-			t.Fatalf("input[%d].id = %q, want %q", i, got, want)
-		}
-	}
-}
-
-func TestNormalizeSubsequentRequestAssistantInputTriggersTranscriptReplacement(t *testing.T) {
-	// After dev's shouldReplaceWebsocketTranscript, assistant messages in input
-	// trigger transcript replacement (no merge with prior state).
-	lastRequest := []byte(`{"model":"gpt-5.4","stream":true,"input":[
-		{"type":"message","role":"user","id":"msg-1","content":"hello"}
-	]}`)
-	lastResponseOutput := []byte(`[
-		{"type":"message","role":"assistant","id":"msg-2","content":"prior assistant"},
-		{"type":"function_call","id":"fc-1","call_id":"call-1","name":"bash","arguments":"{}"}
-	]`)
-	raw := []byte(`{"type":"response.append","input":[
-		{"type":"message","role":"assistant","id":"msg-3","content":"patched assistant turn"}
-	]}`)
-
-	normalized, _, errMsg := normalizeResponsesWebsocketRequest(raw, lastRequest, lastResponseOutput)
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-
-	input := gjson.GetBytes(normalized, "input").Array()
-	if len(input) != 1 {
-		t.Fatalf("input len = %d, want 1 (transcript replacement, not merge)", len(input))
-	}
-	if input[0].Get("id").String() != "msg-3" {
-		t.Fatalf("input[0].id = %q, want %q", input[0].Get("id").String(), "msg-3")
+		t.Fatalf("next request snapshot should match normalized request")
 	}
 }

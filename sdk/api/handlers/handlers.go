@@ -211,6 +211,16 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	return meta
 }
 
+func enrichExecutionMetadataWithRequest(ctx context.Context, rawJSON []byte, meta map[string]any) map[string]any {
+	var headers http.Header
+	if ctx != nil {
+		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
+			headers = ginCtx.Request.Header.Clone()
+		}
+	}
+	return coreexecutor.InjectContinuationMetadata(meta, headers, rawJSON)
+}
+
 func pinnedAuthIDFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
@@ -474,6 +484,7 @@ func (h *BaseAPIHandler) ExecuteWithAuthManager(ctx context.Context, handlerType
 		return nil, nil, errMsg
 	}
 	reqMeta := requestExecutionMetadata(ctx)
+	reqMeta = enrichExecutionMetadataWithRequest(ctx, rawJSON, reqMeta)
 	reqMeta[coreexecutor.RequestedModelMetadataKey] = normalizedModel
 	payload := rawJSON
 	if len(payload) == 0 {
@@ -521,6 +532,7 @@ func (h *BaseAPIHandler) ExecuteCountWithAuthManager(ctx context.Context, handle
 		return nil, nil, errMsg
 	}
 	reqMeta := requestExecutionMetadata(ctx)
+	reqMeta = enrichExecutionMetadataWithRequest(ctx, rawJSON, reqMeta)
 	reqMeta[coreexecutor.RequestedModelMetadataKey] = normalizedModel
 	payload := rawJSON
 	if len(payload) == 0 {
@@ -572,6 +584,7 @@ func (h *BaseAPIHandler) ExecuteStreamWithAuthManager(ctx context.Context, handl
 		return nil, nil, errChan
 	}
 	reqMeta := requestExecutionMetadata(ctx)
+	reqMeta = enrichExecutionMetadataWithRequest(ctx, rawJSON, reqMeta)
 	reqMeta[coreexecutor.RequestedModelMetadataKey] = normalizedModel
 	payload := rawJSON
 	if len(payload) == 0 {
